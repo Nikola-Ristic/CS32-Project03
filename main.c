@@ -51,14 +51,26 @@ typedef struct {
  * to each one in `tokens`. Changes the contents of `line`.
  *
  * Returns the number of tokens.
- *
- * __attribute__((unused)) stops the compiler from warning that a function
- * is never called. You can remove it once you call the function.
  */
-__attribute__((unused))
 static int tokenize(char *line, char *tokens[]) {
-    // TODO (Checkpoint 1)
-    return 0;
+    const char *delims = " \t\n\r\f\v";
+    char *saveptr = NULL;
+    int count = 0;
+
+    char *tok = strtok_r(line, delims, &saveptr);
+    while (tok != NULL) {
+        if (count >= MAX_TOKENS) {
+            return -1;
+        }
+        tokens[count++] = tok;
+        tok = strtok_r(NULL, delims, &saveptr);
+    }
+    tokens[count] = NULL;
+    return count;
+}
+
+static int is_operator(const char *s) {
+    return strcmp(s, "<") == 0 || strcmp(s, ">") == 0 || strcmp(s, "|") == 0;
 }
 
 /**
@@ -68,10 +80,55 @@ static int tokenize(char *line, char *tokens[]) {
  * Returns the number of commands, or -1 if the tokens are not a valid
  * pipeline.
  */
-__attribute__((unused))
 static int parse_pipeline(char *tokens[], int num_tokens, command_t commands[]) {
-    // TODO (Checkpoint 1)
-    return -1;
+    if (num_tokens <= 0) {
+        return -1;
+    }
+
+    int cmd_count = 0;
+    int argc = 0;
+
+    memset(&commands[0], 0, sizeof(command_t));
+
+    for (int i = 0; i < num_tokens; i++) {
+        char *tok = tokens[i];
+
+        if (strcmp(tok, "|") == 0) {
+            if (argc == 0) {
+                return -1;
+            }
+            commands[cmd_count].argv[argc] = NULL;
+            cmd_count++;
+            if (cmd_count >= MAX_COMMANDS) {
+                return -1;
+            }
+            argc = 0;
+            memset(&commands[cmd_count], 0, sizeof(command_t));
+        } else if (strcmp(tok, "<") == 0) {
+            if (i + 1 >= num_tokens || is_operator(tokens[i + 1])) {
+                return -1;
+            }
+            commands[cmd_count].input_file = tokens[++i];
+        } else if (strcmp(tok, ">") == 0) {
+            if (i + 1 >= num_tokens || is_operator(tokens[i + 1])) {
+                return -1;
+            }
+            commands[cmd_count].output_file = tokens[++i];
+        } else {
+            if (argc >= MAX_TOKENS) {
+                return -1;
+            }
+            commands[cmd_count].argv[argc++] = tok;
+        }
+    }
+
+    if (argc == 0) {
+        return -1;
+    }
+    commands[cmd_count].argv[argc] = NULL;
+    cmd_count++;
+
+    return cmd_count;
 }
 
 /**
@@ -81,10 +138,65 @@ static int parse_pipeline(char *tokens[], int num_tokens, command_t commands[]) 
  *
  * Returns the child's process ID, or -1 if no child was started.
  */
-__attribute__((unused))
 static pid_t run_command(command_t *cmd, int in_fd, int out_fd) {
-    // TODO (Checkpoints 2 and 3)
-    return -1;
+    pid_t pid = fork();
+    if (pid < 0) {
+        perror("fork");
+        return -1;
+    }
+
+    if (pid == 0) {
+        if (in_fd != STDIN_FILENO) {
+            if (dup2(in_fd, STDIN_FILENO) < 0) {
+                perror("dup2");
+                _exit(1);
+            }
+            close(in_fd);
+        }
+
+        if (out_fd != STDOUT_FILENO) {
+            if (dup2(out_fd, STDOUT_FILENO) < 0) {
+                perror("dup2");
+                _exit(1);
+            }
+            close(out_fd);
+        }
+
+        if (cmd->input_file != NULL) {
+            int fd_in = open(cmd->input_file, O_RDONLY);
+            if (fd_in < 0) {
+                perror(cmd->input_file);
+                _exit(1);
+            }
+            if (dup2(fd_in, STDIN_FILENO) < 0) {
+                perror("dup2");
+                close(fd_in);
+                _exit(1);
+            }
+            close(fd_in);
+        }
+
+        if (cmd->output_file != NULL) {
+            int fd_out = open(cmd->output_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd_out < 0) {
+                perror(cmd->output_file);
+                _exit(1);
+            }
+            if (dup2(fd_out, STDOUT_FILENO) < 0) {
+                perror("dup2");
+                close(fd_out);
+                _exit(1);
+            }
+            close(fd_out);
+        }
+
+        extern char **environ;
+        execve(cmd->argv[0], cmd->argv, environ);
+        perror(cmd->argv[0]);
+        _exit(127);
+    }
+
+    return pid;
 }
 
 /**
@@ -92,9 +204,60 @@ static pid_t run_command(command_t *cmd, int in_fd, int out_fd) {
  * standard output connected to the next command's standard input. Then
  * waits for all of them and prints each one's exit status, in order.
  */
-__attribute__((unused))
 static void run_pipeline(command_t commands[], int num_commands) {
-    // TODO (Checkpoints 2 and 4)
+    pid_t pids[MAX_COMMANDS];
+    int started = 0;
+    int prev_read_fd = STDIN_FILENO;
+
+    for (int i = 0; i < num_commands; i++) {
+        int pipefd[2] = {-1, -1};
+        int cmd_in_fd = prev_read_fd;
+        int cmd_out_fd = STDOUT_FILENO;
+
+        if (i < num_commands - 1) {
+            if (pipe(pipefd) < 0) {
+                perror("pipe");
+                if (prev_read_fd != STDIN_FILENO) {
+                    close(prev_read_fd);
+                }
+                break;
+            }
+            cmd_out_fd = pipefd[1];
+        }
+
+        pid_t pid = run_command(&commands[i], cmd_in_fd, cmd_out_fd);
+
+        if (prev_read_fd != STDIN_FILENO) {
+            close(prev_read_fd);
+        }
+        if (pipefd[1] >= 0) {
+            close(pipefd[1]);
+        }
+
+        if (pid < 0) {
+            if (pipefd[0] >= 0) {
+                close(pipefd[0]);
+            }
+            break;
+        }
+
+        pids[started++] = pid;
+        prev_read_fd = pipefd[0];
+    }
+
+    if (prev_read_fd != STDIN_FILENO) {
+        close(prev_read_fd);
+    }
+
+    for (int i = 0; i < started; i++) {
+        int status = 0;
+        if (waitpid(pids[i], &status, 0) < 0) {
+            perror("waitpid");
+            continue;
+        }
+        int exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+        printf("exit status: %d\n", exit_code);
+    }
 }
 
 /**
@@ -103,12 +266,29 @@ static void run_pipeline(command_t commands[], int num_commands) {
  * pipeline.
  */
 static void parse_and_run_command(char *line) {
-    // TODO (Checkpoint 1): this is not the correct way to check for the
-    // exit command. For example, the line "  exit  " should also exit.
-    if (strcmp(line, "exit") == 0) {
+    char *tokens[MAX_TOKENS + 1];
+    int num_tokens = tokenize(line, tokens);
+    if (num_tokens < 0) {
+        fprintf(stderr, "Invalid command\n");
+        return;
+    }
+    if (num_tokens == 0) {
+        fprintf(stderr, "Invalid command\n");
+        return;
+    }
+
+    if (strcmp(tokens[0], "exit") == 0) {
         exit(0);
     }
-    fprintf(stderr, "Not implemented.\n");
+
+    command_t commands[MAX_COMMANDS];
+    int num_commands = parse_pipeline(tokens, num_tokens, commands);
+    if (num_commands <= 0) {
+        fprintf(stderr, "Invalid command\n");
+        return;
+    }
+
+    run_pipeline(commands, num_commands);
 }
 
 int main(void) {
@@ -128,3 +308,4 @@ int main(void) {
 
     return 0;
 }
+
